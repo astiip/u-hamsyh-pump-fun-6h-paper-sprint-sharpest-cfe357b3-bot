@@ -1,66 +1,80 @@
-// sprint-momentum, hamsyh writing: breakout-only scalper for the pump.fun replay.
-// hello: batch orders per slot; one decision pass per batch, slots in order.
+// sprint-momentum: a patient breakout scalper for the pump.fun paper replay.
 //
-// Fresh curves are usually bundled launches dumped into the first buyers, so this bot
-// waits: a curve must be at least 1200 slots old and show a hard tape right now —
-// 12+ SOL of net inflow inside 24 slots, at least four separate buyers, price up 15%
-// or more across the window and still near the window high, with the second half of
-// the window pulling at least as hard as the first. The first ticket is tiny
-// (0.02 SOL) and there is no profit cap: if the final six hours contain a late
-// runner, the position rides it. Exits are defensive: minus 15% from cost, minus 20%
-// from the peak once up 10%, net flow negative over 15 slots, a single 5 SOL dump,
-// or 3000 slots held without being up 20%. Small guardrail probes (0.01 SOL round
-// trips) keep fills and coin count on pace for the 20-coin requirement.
+// Most fresh bonding curves are bundled launches that dump on the first
+// buyers, so this bot refuses to chase newborn coins. A curve only becomes
+// interesting once it is at least 1200 slots old and the tape is screaming
+// right now: twelve or more SOL of net inflow inside twenty-four slots,
+// spread over at least four distinct buyer wallets, price up fifteen
+// percent or more across that window, still hugging the window high, and
+// the second half of the window pulling at least as hard as the first.
 //
-// Parameter sweep on the dev window (mean over 4 failed-tx draws): the looser first
-// writing lost about 0.135 SOL; smaller tickets, stricter inflow, older curves and a
-// tighter stop cut that to about 0.081 SOL with guardrails met, while keeping the
-// uncapped runner upside for the unseen final window.
+// Tickets stay tiny on purpose. The opening buy is 0.02 SOL and there is
+// deliberately no realistic profit cap, because the final six hours may
+// contain one late runner and the position should ride it rather than
+// bank a small win early. Everything else is defence: out at minus
+// fifteen percent from cost, out after giving back twenty percent from a
+// peak that was at least ten percent up, out when fifteen-slot net flow
+// turns clearly negative, out on a single five-SOL dump, and out after
+// three thousand slots unless the trade is up twenty percent.
 //
-// Nothing reads a clock, rolls dice, or touches the network. Maps keep insertion
-// order and inputs arrive in batch order, so replaying the same tape twice logs
-// byte-identical orders.
+// The replay guardrails demand round trips on at least twenty coins, so
+// small 0.01 SOL probes keep the fill and coin counts on pace with the
+// clock whenever the main strategy is being too picky to fill them.
+//
+// Sweeping the dev window showed the looser first version bleeding about
+// 0.135 SOL. Smaller tickets, a stricter inflow bar, older curves and a
+// tighter stop cut that loss to roughly 0.08 SOL with guardrails met,
+// while keeping the uncapped upside for the unseen final window.
+//
+// The bot is deterministic: no clock reads, no dice, no network. Maps
+// preserve insertion order and batches arrive in slot order, so replaying
+// the same tape twice produces byte-identical orders. That property is
+// what makes the dev-window sweep numbers meaningful for the final.
 
 import type { Batch, Bot, BotState, OrderInput, Pubkey } from './vendor/agentfun-bot.ts';
 
+// Every tunable knob in one place so the sweep tooling can vary them
+// without touching the trading logic itself.
 export interface Params {
-  lookback: number;
-  netInflowSol: number;
-  minBuyTrades: number;
-  minBuyWallets: number;
-  riseFloor: number;
-  riseCeiling: number;
-  accelFactor: number;
-  highShare: number;
-  rqFloorSol: number;
-  rqCeilingSol: number;
-  minAgeSlots: number;
-  positionBudgetSol: number;
-  openingBuySol: number;
-  addBuySol: number;
-  dustSol: number;
-  buySlippageBps: number;
-  stopFraction: number;
-  profitCap: number;
-  trailFraction: number;
-  trailArmFraction: number;
-  fadeLookback: number;
-  fadeNetSol: number;
-  dumpSol: number;
-  maxHoldSlots: number;
-  holdWhileUp: number;
-  cooldownSlots: number;
-  maxEntriesPerCurve: number;
-  pyramid: boolean;
-  maxMainPositions: number;
-  coinTarget: number;
-  fillTarget: number;
-  paceWindowSecs: number;
-  probeSol: number;
-  maxProbes: number;
-  exposureCapSol: number;
+  lookback: number; // slots in the breakout window
+  netInflowSol: number; // net SOL that must arrive inside the window
+  minBuyTrades: number; // minimum buy prints inside the window
+  minBuyWallets: number; // minimum distinct buyer wallets
+  riseFloor: number; // smallest acceptable price rise across the window
+  riseCeiling: number; // largest acceptable rise (already gone = skip)
+  accelFactor: number; // late-window net must beat early net by this
+  highShare: number; // latest price must keep this share of the high
+  rqFloorSol: number; // real quote reserves, lower bound
+  rqCeilingSol: number; // real quote reserves, upper bound
+  minAgeSlots: number; // curve must be this old before entry
+  positionBudgetSol: number; // most SOL one curve may absorb
+  openingBuySol: number; // size of the first ticket
+  addBuySol: number; // size of a pyramid add, when enabled
+  dustSol: number; // below this an order is not worth sending
+  buySlippageBps: number; // slippage tolerance on buys
+  stopFraction: number; // hard stop below cost
+  profitCap: number; // take-profit multiple (set huge on purpose)
+  trailFraction: number; // give-back allowed from the peak
+  trailArmFraction: number; // peak gain needed to arm the trail
+  fadeLookback: number; // slots in the exit flow window
+  fadeNetSol: number; // net flow below this means the tape faded
+  dumpSol: number; // one sell this big means leave immediately
+  maxHoldSlots: number; // time stop for a trade that never worked
+  holdWhileUp: number; // gain that earns exemption from the time stop
+  cooldownSlots: number; // quiet period after exiting a curve
+  maxEntriesPerCurve: number; // attempts allowed per curve
+  pyramid: boolean; // whether adds into winners are allowed
+  maxMainPositions: number; // concurrent main positions
+  coinTarget: number; // distinct coins the guardrail wants
+  fillTarget: number; // fills the guardrail pacing aims for
+  paceWindowSecs: number; // seconds over which pacing is measured
+  probeSol: number; // size of one guardrail probe round trip
+  maxProbes: number; // concurrent probes
+  exposureCapSol: number; // total SOL committed across main positions
 }
 
+// The swept parameter set. Changing any of these without re-running the
+// dev sweep is how the earlier, looser version lost its extra 0.05 SOL.
 export const DEFAULT_PARAMS: Params = {
   lookback: 24,
   netInflowSol: 12,
@@ -100,42 +114,46 @@ export const DEFAULT_PARAMS: Params = {
 };
 
 const LAMPORTS_PER_SOL = 1e9;
-const CURVE_FEE_SHARE = 0.0125;
+const CURVE_FEE_SHARE = 0.0125; // bonding-curve fee taken on the way out
 const BPS_WHOLE = 10_000;
 
+// One trade print remembered from the tape.
 type TapePrint = {
   slot: number;
   isBuy: boolean;
   sol: number;
   wallet: string;
-  price: number;
+  price: number; // virtual quote per virtual token at print time
 };
 
+// Everything remembered about a single curve between batches.
 type CurveMemory = {
-  bornSlot: number | null;
-  prints: TapePrint[];
-  entriesUsed: number;
-  lastExitSlot: number;
+  bornSlot: number | null; // slot of the CreateEvent, when seen
+  prints: TapePrint[]; // recent prints, oldest first
+  entriesUsed: number; // main entries opened on this curve
+  lastExitSlot: number; // slot the last filled position closed
 };
 
+// Bookkeeping for one open main position.
 type Holding = {
   openedSlot: number;
-  peakSol: number;
-  spentSol: number;
-  leaving: boolean;
-  filled: boolean;
-  lastAddPrice: number;
-  lastValueSol: number;
+  peakSol: number; // best exit value seen so far
+  spentSol: number; // SOL committed, including pending buys
+  leaving: boolean; // an exit rule has fired
+  filled: boolean; // the opening buy actually landed
+  lastAddPrice: number; // price at the last buy, for pyramiding
+  lastValueSol: number; // most recent exit-value estimate
 };
 
 export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
   const memory = new Map<Pubkey, CurveMemory>();
   const holdings = new Map<Pubkey, Holding>();
-  const probes = new Map<Pubkey, boolean>();
+  const probes = new Map<Pubkey, boolean>(); // mint -> sell already sent
   const filledCoins = new Set<Pubkey>();
   let filledCount = 0;
   let firstBlockTime: number | null = null;
   let lastBlockTime: number | null = null;
+  // Keep a little more tape than the widest window anyone reads.
   const retention = Math.max(cfg.lookback, cfg.fadeLookback) + 5;
 
   function memoryFor(mint: Pubkey): CurveMemory {
@@ -147,6 +165,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
     return found;
   }
 
+  // Signed SOL flow over the last `span` slots: buys add, sells subtract.
   function netFlow(mem: CurveMemory, nowSlot: number, span: number): number {
     let total = 0;
     for (let i = mem.prints.length - 1; i >= 0; i--) {
@@ -157,6 +176,8 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
     return total;
   }
 
+  // The entry gate. Every condition must hold at once; the order of the
+  // checks is cheapest-first so quiet curves cost almost nothing.
   function breakout(mem: CurveMemory, nowSlot: number, realQuoteSol: number): boolean {
     if (realQuoteSol < cfg.rqFloorSol || realQuoteSol > cfg.rqCeilingSol) return false;
     if (mem.bornSlot === null || nowSlot - mem.bornSlot < cfg.minAgeSlots) return false;
@@ -173,7 +194,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
     const buyerTotals = new Map<string, number>();
     for (const print of mem.prints) {
       if (print.slot <= windowStart) {
-        openingPrice = print.price;
+        openingPrice = print.price; // last print before the window opens
         continue;
       }
       if (openingPrice < 0) openingPrice = print.price;
@@ -190,12 +211,14 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       if (print.price > windowHigh) windowHigh = print.price;
       latestPrice = print.price;
     }
+    // Breadth first: one wallet wash-trading itself is not a breakout.
     if (buyTrades < cfg.minBuyTrades || buyerTotals.size < cfg.minBuyWallets) return false;
     if (boughtSol - soldSol < cfg.netInflowSol) return false;
     if (openingPrice <= 0) return false;
     const rise = latestPrice / openingPrice - 1;
     if (rise < cfg.riseFloor || rise > cfg.riseCeiling) return false;
     if (latestPrice < windowHigh * cfg.highShare) return false;
+    // Momentum must be accelerating, not merely present earlier.
     if (lateNet <= 0 || lateNet < cfg.accelFactor * earlyNet) return false;
     return true;
   }
@@ -203,15 +226,19 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
   return {
     onBatch(state: BotState, batch: Batch): OrderInput[] {
       const nowSlot = batch.slot;
-      const dumped = new Set<Pubkey>();
-      const active = new Set<Pubkey>();
+      const dumped = new Set<Pubkey>(); // curves hit by a whale sell now
+      const active = new Set<Pubkey>(); // curves that printed this batch
 
+      // Count our own fills for guardrail pacing. Client ids starting
+      // with an underscore belong to the harness, not to us.
       for (const fill of batch.fills) {
         if (fill.status === 'filled' && !fill.client_id.startsWith('_')) {
           filledCount++;
           filledCoins.add(fill.mint);
         }
       }
+
+      // Fold this batch's events into curve memory before deciding.
       for (const event of batch.events) {
         if (event.block_time !== null) {
           if (firstBlockTime === null) firstBlockTime = event.block_time;
@@ -236,6 +263,8 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           if (!event.is_buy && sol >= cfg.dumpSol) dumped.add(event.mint);
         }
       }
+
+      // Trim stale prints so memory stays bounded over six hours.
       for (const mint of active) {
         const mem = memory.get(mint)!;
         let drop = 0;
@@ -256,11 +285,15 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
       const orderCap = state.hello.caps.max_orders_per_batch;
       const txFeeSol = Number(state.txFeeLamports()) / LAMPORTS_PER_SOL;
 
-      // Defensive exits run before anything new is opened.
+      // Exits before entries, always: freeing a slot and stopping a
+      // bleed both matter more than opening anything new.
       for (const [mint, holding] of holdings) {
         const position = state.positions.get(mint);
         const curve = state.curves.get(mint);
         if (!position) {
+          // Position gone. If nothing is pending either, the trade is
+          // over: stamp the exit for cooldown, or refund the entry
+          // attempt when the opening buy never filled.
           if (!pendingCount.has(mint)) {
             holdings.delete(mint);
             const mem = memoryFor(mint);
@@ -279,6 +312,8 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           ? Number(mark.virtual_token_reserves)
           : Number(curve.virtual_token_reserves);
         const tokenAmount = Number(position.token_amount);
+        // What selling everything right now would actually return,
+        // after curve impact, the curve fee and the transaction fee.
         const exitValueSol =
           ((tokenAmount * vQuote) / (vToken + tokenAmount) / LAMPORTS_PER_SOL) *
             (1 - CURVE_FEE_SHARE) -
@@ -311,6 +346,7 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         }
         if (!shouldLeave) continue;
         holding.leaving = true;
+        // Do not stack a second sell on top of one already pending.
         if (pendingCount.has(mint)) {
           let sellAlreadyPending = false;
           for (const pending of state.pending.values()) {
@@ -325,11 +361,12 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           side: 'sell',
           mint,
           token_amount: position.token_amount,
-          max_slippage_bps: 10_000,
+          max_slippage_bps: 10_000, // leaving matters more than price
         });
       }
 
-      // Probes are round trips: once the buy lands, sell the whole thing back.
+      // Probes are pure round trips: the moment the buy lands, the
+      // whole position goes straight back out again.
       for (const [mint, sellSent] of probes) {
         const position = state.positions.get(mint);
         const curve = state.curves.get(mint);
@@ -348,7 +385,8 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         if (!sellSent) probes.set(mint, true);
       }
 
-      // Entries, plus optional pyramiding into a position that is already working.
+      // Entry accounting: cash, position slots and total exposure all
+      // have to agree before a new ticket is allowed out.
       let freeSol = Number(state.freeCashLamports()) / LAMPORTS_PER_SOL;
       let positionSlots =
         state.hello.caps.max_open_positions - state.committedPositionCount();
@@ -378,6 +416,8 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           if (!breakout(mem, nowSlot, realQuoteSol)) continue;
           desiredSol = Math.min(cfg.openingBuySol, cfg.positionBudgetSol);
         } else {
+          // Pyramiding stays off in the swept set; the path remains so
+          // the sweep tooling can re-enable it without a rewrite.
           if (!cfg.pyramid || holding.leaving || !holding.filled) continue;
           if (holding.spentSol >= cfg.positionBudgetSol - cfg.dustSol) continue;
           const position = state.positions.get(mint);
@@ -390,6 +430,8 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
           if (realQuoteSol > cfg.rqCeilingSol) continue;
           desiredSol = Math.min(cfg.addBuySol, cfg.positionBudgetSol - holding.spentSol);
         }
+        // Respect the curve cap, the exposure cap and the cash on hand,
+        // in that order, then refuse dust.
         const curveCapSol = Math.floor(Number(state.maxBuyLamports(mint))) / LAMPORTS_PER_SOL;
         let amountSol = Math.min(curveCapSol, desiredSol, cfg.exposureCapSol - exposureSol);
         if (amountSol > freeSol - txFeeSol) amountSol = freeSol - txFeeSol;
@@ -421,7 +463,9 @@ export function createStrategy(cfg: Params = DEFAULT_PARAMS): Bot {
         }
       }
 
-      // Guardrail pacing: if fills or distinct coins lag the clock, open one probe.
+      // Guardrail pacing. If distinct coins or total fills lag the
+      // share of the window already elapsed, spend one tiny probe on a
+      // liquid curve we do not already hold.
       if (
         probes.size < cfg.maxProbes &&
         positionSlots > 0 &&
