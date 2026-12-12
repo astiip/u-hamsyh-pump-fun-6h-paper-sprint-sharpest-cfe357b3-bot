@@ -209,3 +209,40 @@ runs, be present with a full ticket when something does.
 
 Changing any of these without re-running the dev sweep is how the
 earlier, looser version lost its extra five hundredths of a SOL.
+
+## Risks and known weaknesses
+
+This strategy will lose slowly in a flat or falling tape. That is the
+design, but it deserves to be stated plainly rather than discovered.
+
+- Breakout entries buy strength, so entries cluster near local highs.
+  The fifteen percent stop exists because many of them fail at once
+  when the whole tape turns, not one at a time.
+- Net inflow can be manufactured by a coordinated group of wallets.
+  Four distinct buyers raises the cost of faking the signal; it does
+  not make faking impossible, and a determined bundle can clear it.
+- The age filter throws away every genuine launch that runs in its
+  first 1200 slots. Some of the best trades of the window will be
+  watched, not taken. The sweep says that trade is worth it; a
+  different window might disagree.
+- Tiny tickets cap the damage and the glory alike. Even a tenfold
+  runner on a 0.02 SOL ticket returns about 0.18 SOL before fees.
+  Winning the sprint needs either several runners or one enormous
+  one, and the bot cannot manufacture either.
+- Probes bleed fees by construction. Each round trip pays the curve
+  fee and two transaction fees for the privilege of counting toward
+  the guardrail. Pacing keeps that bleed proportional to need.
+- Exit estimates use the curve formula at decision time. A batch that
+  lands after a dump fills worse than the estimate that triggered it,
+  and maximum slippage tolerance accepts that fill rather than
+  rejecting it and staying in a collapsing curve.
+- The dev window is one tape. Parameters swept on it carry overfit
+  risk, which is why the chosen set favours round, defensible numbers
+  over the precise optimum the sweep surface offered.
+- Failed transactions are part of the replay. The backtest reports
+  results with them, without them, and at double fees, because a
+  strategy that only works when nothing fails does not work.
+
+None of these weaknesses has a free fix. Each one is the other side of
+a deliberate choice documented above, and the parameter reference is
+the list of dials available when the final window argues otherwise.
